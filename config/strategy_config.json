@@ -1,0 +1,14 @@
+{
+  "user_id": "demo_user_001",
+  "wallet_id": "wallet_demo_001",
+  "active_strategies": [
+    "supertrend", "mean_reversion", "grid_trading", "arbitrage", "triangular_arbitrage",
+    "breakout", "sentiment_nlp", "statistical_arbitrage", "volatility_switcher", "quant_model_switcher"
+  ],
+  "risk_parameters": {
+    "max_daily_loss_pct": 0.03,
+    "max_trade_size_pct": 0.10,
+    "drawdown_pause_threshold": 0.05,
+    "exposure_limit_per_asset_pct": 0.20
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "supertrend": 0.15,
+  "mean_reversion": 0.15,
+  "grid_trading": 0.10,
+  "arbitrage": 0.10,
+  "triangular_arbitrage": 0.10,
+  "breakout": 0.10,
+  "sentiment_nlp": 0.10,
+  "statistical_arbitrage": 0.10,
+  "volatility_switcher": 0.05,
+  "quant_model_switcher": 0.05
+}

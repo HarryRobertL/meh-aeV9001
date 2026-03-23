@@ -1,0 +1,7 @@
+{
+  "timeframe": "1h",
+  "lookback_period": 50,
+  "return_calc": "log",
+  "default_start_date": "2020-03-01T00:00:00Z",
+  "default_end_date": "2020-05-01T00:00:00Z"
+}
