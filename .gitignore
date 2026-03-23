@@ -15,5 +15,6 @@ logs/
 
 .env
 .env.*
+config/credentials.env
 
 arbitrax-patricia-ui-main/dist/

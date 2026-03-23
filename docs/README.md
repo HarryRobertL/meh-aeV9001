@@ -1,3 +1,4 @@
-# docs
+# Documentation
 
-This folder contains the docs components of the ArbitraX engine.
+- `ARCHITECTURE.md` - system structure and data/control flow
+- `PRODUCTION_HARDENING_RUNBOOK.md` - operations, SLO, migration, and release gates
