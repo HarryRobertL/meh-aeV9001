@@ -5,7 +5,14 @@ sqlalchemy
 psycopg2-binary
 ccxt
 pandas
+numpy
 web3
 pytest
 httpx
 alembic
+websockets
+python-dotenv
+torch
+transformers
+yfinance
+requests

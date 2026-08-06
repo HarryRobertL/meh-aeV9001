@@ -1,15 +1,15 @@
-
-import pandas as pd
 import numpy as np
-import datetime
+import pandas as pd
 from utils.logger import log_event
-from utils.performance import fetch_strategy_performance_logs
+from utils.performance import get_strategy_metrics
+from strategies.live.base import BaseStrategy
 
-class Strategy:
-    def __init__(self, exchange_client, wallet_id, user_profile):
-        self.client = exchange_client
-        self.wallet_id = wallet_id
-        self.user_profile = user_profile
+
+class Strategy(BaseStrategy):
+    symbol = "BTC/USD"
+
+    def __init__(self, bus, wallet_id, user_profile=None, **deps):
+        super().__init__(bus, wallet_id, user_profile, **deps)
         self.strategy_pool = [
             "supertrend",
             "mean_reversion",
@@ -19,52 +19,66 @@ class Strategy:
             "triangular_arbitrage",
             "sentiment_nlp",
             "statistical_arbitrage",
-            "volatility_switcher"
+            "volatility_switcher",
         ]
         self.allocation_thresholds = {
             "sharpe_min": 1.2,
             "drawdown_max": 0.15,
-            "volatility_max": 0.25
+            "volatility_max": 0.25,
         }
 
     def run(self):
-        logs_df = fetch_strategy_performance_logs(self.wallet_id)
-        if logs_df.empty:
+        metrics = get_strategy_metrics(self.wallet_id)
+        if not metrics:
             log_event("QUANT_SWITCHER", "No strategy performance data found.")
+            return {"signal": "hold", "exposure": 0.0}
+
+        # Build a synthetic frame from log-backed metrics for allocation.
+        rows = []
+        for strategy, values in metrics.items():
+            rows.append(
+                {
+                    "strategy": strategy,
+                    "pnl": values.get("pnl", 0.0),
+                    "sharpe": values.get("sharpe", 0.0),
+                    "drawdown": values.get("drawdown", 0.0),
+                }
+            )
+        logs_df = pd.DataFrame(rows)
+        if logs_df.empty:
             return {"signal": "hold", "exposure": 0.0}
 
         decisions = []
         for strategy in self.strategy_pool:
-            strat_df = logs_df[logs_df["strategy"] == strategy].copy()
-            if strat_df.empty or len(strat_df) < 10:
+            row = logs_df[logs_df["strategy"] == strategy]
+            if row.empty:
                 continue
+            sharpe = float(row["sharpe"].iloc[0])
+            drawdown = float(row["drawdown"].iloc[0])
+            volatility = abs(float(row["pnl"].iloc[0])) * 0.01
 
-            strat_df["returns"] = strat_df["pnl"].pct_change().fillna(0)
-            sharpe = np.mean(strat_df["returns"]) / (np.std(strat_df["returns"]) + 1e-6)
-            drawdown = self.calculate_max_drawdown(strat_df["returns"].cumsum())
-            volatility = np.std(strat_df["returns"])
-
-            if sharpe > self.allocation_thresholds["sharpe_min"] and drawdown < self.allocation_thresholds["drawdown_max"]:
+            if (
+                sharpe > self.allocation_thresholds["sharpe_min"]
+                and drawdown < self.allocation_thresholds["drawdown_max"]
+                and volatility < self.allocation_thresholds["volatility_max"]
+            ):
                 weight = round(min(1.0, sharpe / 2), 2)
-                decisions.append({
-                    "strategy": strategy,
-                    "weight": weight,
-                    "sharpe": round(sharpe, 2),
-                    "drawdown": round(drawdown, 3),
-                    "volatility": round(volatility, 3)
-                })
+                decisions.append(
+                    {
+                        "strategy": strategy,
+                        "weight": weight,
+                        "sharpe": round(sharpe, 2),
+                        "drawdown": round(drawdown, 3),
+                        "volatility": round(volatility, 3),
+                    }
+                )
 
         if decisions:
             log_event("QUANT_SWITCH_DECISION", f"{decisions}")
             return {
                 "signal": "allocate",
                 "strategies": decisions,
-                "exposure": sum([d["weight"] for d in decisions])
+                "exposure": sum(d["weight"] for d in decisions),
             }
 
         return {"signal": "hold", "exposure": 0.0}
-
-    def calculate_max_drawdown(self, cumulative_returns):
-        peak = cumulative_returns.cummax()
-        drawdown = (cumulative_returns - peak)
-        return abs(drawdown.min())

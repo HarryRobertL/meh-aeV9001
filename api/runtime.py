@@ -52,8 +52,13 @@ class EngineRuntime:
 
         self._worker_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._engine_core = None
+        self._md_collector = None
+        self._broker = None
+        self._services_bootstrapped = False
 
         self._user_id, self._wallet_id = self._load_runtime_config()
+        self._md_symbols = self._load_md_symbols()
         self._seed_strategy_status()
         if os.getenv("ARBITRAX_SKIP_LOG_INGEST", "0") != "1":
             self._ingest_existing_logs()
@@ -72,6 +77,57 @@ class EngineRuntime:
             return cfg.get("user_id", default_user), cfg.get("wallet_id", default_wallet)
         except Exception:
             return default_user, default_wallet
+
+    def _load_md_symbols(self) -> List[str]:
+        cfg_path = os.path.join("config", "strategy_config.json")
+        default = ["BTC/USD", "ETH/USD", "SOL/USD", "AVAX/USD", "ETC/USD", "BTC/ETH"]
+        env = os.getenv("ARBITRAX_MD_SYMBOLS")
+        if env:
+            return [s.strip() for s in env.split(",") if s.strip()]
+        if not os.path.exists(cfg_path):
+            return default
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            md = cfg.get("market_data") or {}
+            symbols = md.get("symbols") or default
+            return symbols if symbols else default
+        except Exception:
+            return default
+
+    def _bootstrap_services(self) -> None:
+        """Load MD bus + FinBERT + Alpaca OMS once; construct long-lived EngineCore."""
+        if self._services_bootstrapped:
+            return
+        from data.collector import bootstrap_market_data
+        from ai_layer.finbert_worker import FinBertWorker
+        from core.engine_core import EngineCore
+        from core.alpaca_broker import AlpacaBroker
+
+        bus, collector = bootstrap_market_data(symbols=self._md_symbols)
+        self._md_collector = collector
+        FinBertWorker.get().bootstrap()
+        broker = AlpacaBroker()
+        self._broker = broker
+        self._engine_core = EngineCore(
+            user_id=self._user_id,
+            wallet_id=self._wallet_id,
+            bus=bus,
+            broker=broker,
+        )
+        try:
+            report = self._engine_core.oms.reconcile()
+            self._logger.info("OMS reconcile: %s", report)
+        except Exception:
+            self._logger.exception("OMS reconcile failed at bootstrap")
+        self._engine_core.oms.bind_market_bus(bus)
+        self._engine_core.oms.start_bracket_monitor(bus, interval_s=0.5)
+        self._services_bootstrapped = True
+        self._logger.info(
+            "Bootstrapped MD bus + FinBERT + Alpaca OMS symbols=%s live_orders=%s",
+            self._md_symbols,
+            self._engine_core.oms.live_orders,
+        )
 
     def _seed_strategy_status(self) -> None:
         now = _utcnow()
@@ -130,6 +186,19 @@ class EngineRuntime:
             if self._risk_policy.kill_switch_enabled:
                 self._store.record_lifecycle("start_blocked", False, "Blocked by kill switch")
                 return False
+            try:
+                self._bootstrap_services()
+            except Exception as exc:
+                self._logger.exception("Service bootstrap failed")
+                self._store.record_lifecycle("start_blocked", False, f"Bootstrap failed: {exc}")
+                self._health = EngineHealth(
+                    state="degraded",
+                    message="Bootstrap failed",
+                    last_error=str(exc),
+                    updated_at=_utcnow(),
+                    warnings=self._warnings,
+                )
+                return False
             self._running = True
             started = True
             self._stop_event.clear()
@@ -166,6 +235,24 @@ class EngineRuntime:
             )
             self._last_heartbeat = now
             self._store.record_lifecycle("stop", False, "Engine stop requested")
+        if self._md_collector is not None:
+            try:
+                self._md_collector.stop(timeout=5.0)
+            except Exception:
+                self._logger.exception("Failed to stop market data collector")
+            self._services_bootstrapped = False
+            if self._engine_core is not None:
+                try:
+                    self._engine_core.oms.stop_bracket_monitor()
+                except Exception:
+                    pass
+            self._engine_core = None
+        if self._broker is not None:
+            try:
+                self._broker.close()
+            except Exception:
+                pass
+            self._broker = None
         if stopped:
             self._emit_event("engine_status", self.status(), severity="info")
         return True
@@ -174,10 +261,14 @@ class EngineRuntime:
         while not self._stop_event.is_set():
             try:
                 self._sync_strategy_state_file()
-                from core.engine_core import EngineCore
-
-                core = EngineCore(user_id=self._user_id, wallet_id=self._wallet_id)
-                core.run()
+                if self._engine_core is None:
+                    self._bootstrap_services()
+                # Bracket pass every cycle (belt-and-suspenders vs monitor thread)
+                try:
+                    self._engine_core.oms.evaluate_brackets()
+                except Exception:
+                    self._logger.exception("Bracket evaluation failed")
+                self._engine_core.run()
                 now = _utcnow()
                 with self._lock:
                     self._last_heartbeat = now
@@ -273,6 +364,13 @@ class EngineRuntime:
     def engage_kill_switch(self, reason: str, updated_by: str = "api") -> RiskPolicy:
         policy = self._store.set_kill_switch(True, reason=reason, updated_by=updated_by)
         self._risk_policy = policy
+        if self._engine_core is not None:
+            try:
+                self._engine_core.oms.set_kill_switch(True)
+                flatten_report = self._engine_core.oms.hard_kill_switch_flatten_all()
+                self._logger.critical("Kill switch flatten report: %s", flatten_report)
+            except Exception:
+                self._logger.exception("Kill switch flatten failed")
         self.stop()
         self._emit_event("error", {"event_type": "KILL_SWITCH_ENGAGED", "reason": reason}, severity="error")
         return policy
@@ -280,6 +378,8 @@ class EngineRuntime:
     def release_kill_switch(self, reason: str, updated_by: str = "api") -> RiskPolicy:
         policy = self._store.set_kill_switch(False, reason=reason, updated_by=updated_by)
         self._risk_policy = policy
+        if self._engine_core is not None:
+            self._engine_core.oms.set_kill_switch(False)
         self._emit_event("log", {"event_type": "KILL_SWITCH_RELEASED", "reason": reason}, severity="info")
         return policy
 

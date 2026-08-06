@@ -8,6 +8,8 @@
 - ✅ Unit + strategy test coverage (`/tests/`)
 - ✅ Multi-user + multi-exchange safe execution
 - ✅ Central limiter config via `config/rate_limiter_config.json`
+- ✅ Alpaca crypto MD bus + FinBERT singleton
+- ✅ Alpaca paper OMS (submit / fill poll / reconcile / kill-switch cancel-all)
 
 ---
 
@@ -17,7 +19,8 @@
 |------------------------------------------------|------------------------|--------------|----------------------------------|
 | **Async/event-driven order flow**              | ✅                      | ❌ Not done   | Rewrite executor/router in `asyncio` |
 | **Execution queues per strategy/exchange**     | ✅                      | ❌ Not done   | Add Patricia or shared queue logic |
-| **Latency-optimized sockets (websockets)**     | ✅                      | 🟡 Partial    | Add if not using CCXT polling     |
+| **Latency-optimized sockets (websockets)**     | ✅                      | ✅ Done       | Alpaca crypto WS bus in `data/collector.py` |
+| **FinBERT / model singleton**                  | ✅                      | ✅ Done       | `ai_layer/finbert_worker.py` loads once at bootstrap |
 | **Realtime PnL + slippage feedback**           | ✅                      | ❌ Not done   | Build performance monitor module |
 | **Microsecond timers (ultra-low latency)**     | Advanced               | ❌ Not done   | Optional (for colocated systems) |
 

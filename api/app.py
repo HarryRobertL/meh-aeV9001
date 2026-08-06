@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from api.auth import AuthContext, require_scope, validate_websocket_auth
 from api.config import get_api_keys
+from api.env_bootstrap import load_env
 from api.logging_config import configure_logging
 from api.runtime import runtime
 from api.schemas import (
@@ -25,6 +26,7 @@ from api.schemas import (
     WsEvent,
 )
 
+load_env()
 configure_logging()
 logger = logging.getLogger("arbitrax.api")
 app = FastAPI(title="ArbitraX Engine Adapter", version="0.1.0")

@@ -1,31 +1,35 @@
 from core.token_bucket_limiter import TokenBucketLimiter
 import json
+import os
 
-with open("config/rate_limiter_config.json") as f:
+_config_path = os.path.join("config", "rate_limiter_config.json")
+with open(_config_path) as f:
     config = json.load(f)
 
 limiter = TokenBucketLimiter(config)
 
-
-from core.token_bucket_limiter import TokenBucketLimiter
-limiter = TokenBucketLimiter(config)
-import os
-import json
 from utils.logger import log_event
 from utils.risk import RiskManager
 from core.executor import Executor
+from core.alpaca_broker import AlpacaBroker
+from core.oms import OrderManagementSystem
 from ai_layer.patricia import Patricia
-from utils.connectors import load_wallet, load_exchange_client, load_user_profile
+from utils.connectors import load_wallet, load_user_profile
+from data.collector import MarketDataBus
+
 
 class EngineCore:
-    def __init__(self, user_id, wallet_id):
+    def __init__(self, user_id, wallet_id, bus=None, oms=None, broker=None):
         self.user_id = user_id
         self.wallet_id = wallet_id
         self.user_profile = load_user_profile(user_id)
         self.wallet = load_wallet(wallet_id)
-        self.exchange_client = load_exchange_client(wallet_id)
-        self.executor = Executor(self.exchange_client, wallet_id)
+        self.bus = bus or MarketDataBus.get()
+        self.broker = broker or AlpacaBroker()
         self.risk_manager = RiskManager(user_id)
+        self.oms = oms or OrderManagementSystem(self.broker, self.risk_manager)
+        self.risk_manager.bind_oms(self.oms)
+        self.executor = Executor(self.bus, wallet_id, oms=self.oms, risk=self.risk_manager)
         self.strategy_decider = Patricia(user_id)
 
     def run(self):
@@ -47,7 +51,20 @@ class EngineCore:
         except Exception as e:
             log_event("ENGINE_ERROR", str(e))
 
+
 if __name__ == "__main__":
-    # For demo/test: replace with actual runtime parameters or CLI args
-    core = EngineCore(user_id="demo_user_001", wallet_id="wallet_abc123")
-    core.run()
+    from data.collector import bootstrap_market_data
+    from ai_layer.finbert_worker import FinBertWorker
+
+    bus, collector = bootstrap_market_data()
+    FinBertWorker.get().bootstrap()
+    core = EngineCore(user_id="demo_user_001", wallet_id="wallet_abc123", bus=bus)
+    try:
+        core.oms.reconcile()
+        core.oms.bind_market_bus(bus)
+        core.oms.start_bracket_monitor(bus)
+        core.run()
+    finally:
+        core.oms.stop_bracket_monitor()
+        collector.stop()
+        core.broker.close()

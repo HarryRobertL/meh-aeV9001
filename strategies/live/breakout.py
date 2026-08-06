@@ -1,24 +1,24 @@
-
-import pandas as pd
-import ccxt
 from utils.logger import log_event
+from strategies.live.base import BaseStrategy
 
-class Strategy:
-    def __init__(self, exchange_client, wallet_id, user_profile):
-        self.client = exchange_client
-        self.wallet_id = wallet_id
-        self.symbol = "AVAX/USDT"
+
+class Strategy(BaseStrategy):
+    symbol = "AVAX/USD"
+
+    def __init__(self, bus, wallet_id, user_profile=None, **deps):
+        super().__init__(bus, wallet_id, user_profile, **deps)
         self.lookback = 20
-        self.buffer_pct = 0.004  # 0.4% above resistance / below support
-        self.amount = 1.0
+        self.buffer_pct = 0.004
+        self.amount = 0.5
 
     def run(self):
-        candles = self.client.fetch_ohlcv(self.symbol, timeframe='15m', limit=self.lookback + 10)
-        df = pd.DataFrame(candles, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        if self.warming_up(self.lookback + 10, timeframe="15m"):
+            return self.hold_warming()
 
-        resistance = df['high'].rolling(self.lookback).max().iloc[-2]
-        support = df['low'].rolling(self.lookback).min().iloc[-2]
-        current_price = df['close'].iloc[-1]
+        df = self.bars_df(timeframe="15m", limit=self.lookback + 10)
+        resistance = float(df["high"].rolling(self.lookback).max().iloc[-2])
+        support = float(df["low"].rolling(self.lookback).min().iloc[-2])
+        current_price = float(df["close"].iloc[-1])
 
         upper_trigger = resistance * (1 + self.buffer_pct)
         lower_trigger = support * (1 - self.buffer_pct)
@@ -27,7 +27,7 @@ class Strategy:
             log_event("BREAKOUT_BUY", f"{self.symbol} broke above resistance @ {current_price:.3f}")
             return self.create_trade("buy", current_price)
 
-        elif current_price < lower_trigger:
+        if current_price < lower_trigger:
             log_event("BREAKOUT_SELL", f"{self.symbol} broke below support @ {current_price:.3f}")
             return self.create_trade("sell", current_price)
 
@@ -41,7 +41,7 @@ class Strategy:
             "amount": self.amount,
             "strategy": "breakout",
             "wallet": self.wallet_id,
-            "exposure": (price * self.amount) / 1000
+            "exposure": (price * self.amount) / 1000,
         }
         log_event("TRADE_SIGNAL", f"{trade}")
         return trade
