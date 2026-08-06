@@ -1,9 +1,11 @@
+"""ARCHIVED — not on the live execution path. Class is ArchivedStrategy (inert to Executor)."""
+
 import pandas as pd
 from utils.logger import log_event
 from strategies.live.base import BaseStrategy
 
 
-class Strategy(BaseStrategy):
+class ArchivedStrategy(BaseStrategy):
     symbol = "ETH/USD"
     symbols = ["ETH/USD", "ETC/USD"]
 

@@ -122,9 +122,14 @@ class EngineRuntime:
             self._logger.exception("OMS reconcile failed at bootstrap")
         self._engine_core.oms.bind_market_bus(bus)
         self._engine_core.oms.start_bracket_monitor(bus, interval_s=0.5)
+        try:
+            self._engine_core.start_regime_runtime()
+        except Exception:
+            self._logger.exception("Failed to start regime trading runtime")
+            raise
         self._services_bootstrapped = True
         self._logger.info(
-            "Bootstrapped MD bus + FinBERT + Alpaca OMS symbols=%s live_orders=%s",
+            "Bootstrapped MD bus + FinBERT + Alpaca OMS + RegimeRuntime symbols=%s live_orders=%s",
             self._md_symbols,
             self._engine_core.oms.live_orders,
         )
@@ -156,23 +161,17 @@ class EngineRuntime:
     def _load_configured_strategies(self) -> List[str]:
         cfg_path = os.path.join("config", "strategy_config.json")
         default_strategies = [
-            "supertrend",
             "mean_reversion",
-            "grid_trading",
-            "arbitrage",
-            "triangular_arbitrage",
+            "supertrend",
             "breakout",
-            "sentiment_nlp",
-            "statistical_arbitrage",
-            "volatility_switcher",
-            "quant_model_switcher",
+            "grid_trading",
         ]
         if not os.path.exists(cfg_path):
             return default_strategies
         try:
             with open(cfg_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            configured = cfg.get("active_strategies", [])
+            configured = cfg.get("live_allowlist") or cfg.get("active_strategies", [])
             return configured if configured else default_strategies
         except Exception:
             return default_strategies
@@ -242,6 +241,10 @@ class EngineRuntime:
                 self._logger.exception("Failed to stop market data collector")
             self._services_bootstrapped = False
             if self._engine_core is not None:
+                try:
+                    self._engine_core.stop_regime_runtime()
+                except Exception:
+                    self._logger.exception("Failed to stop regime runtime")
                 try:
                     self._engine_core.oms.stop_bracket_monitor()
                 except Exception:
@@ -469,6 +472,10 @@ class EngineRuntime:
 
             if event_type == "PATRICIA_DECISION":
                 strategies = _parse_list_like(message)
+                if not strategies:
+                    parsed = _parse_dict_like(message)
+                    if parsed and isinstance(parsed.get("selected"), list):
+                        strategies = [str(v) for v in parsed["selected"]]
                 focus = strategies[0] if strategies else "unknown"
                 self._patricia_state = PatriciaState(
                     state="active" if self._running else "inactive",

@@ -1,7 +1,7 @@
 """OMS signal mapping, inventory clamp, brackets, and flatten tests."""
 
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from core.oms import (
     OpenPosition,
@@ -26,6 +26,7 @@ def _mock_broker():
     }
     broker.get_positions.return_value = []
     broker.get_open_orders.return_value = []
+    broker.get_order_by_client_id.return_value = None
     return broker
 
 
@@ -90,19 +91,57 @@ class TestInventoryClamp(unittest.TestCase):
         oms.clamp_sell_intent(intent, snap)
         self.assertAlmostEqual(intent.qty, 0.01)
 
+    def test_clamp_then_submit_qty(self):
+        broker = _mock_broker()
+        broker.get_positions.return_value = [{"symbol": "ETH/USD", "qty": "0.01"}]
+        risk = RiskManager("u1", limits=RiskLimits(max_order_notional=500, max_qty_eth=1.0))
+        oms = OrderManagementSystem(broker, risk, live_orders=True)
+        risk.bind_oms(oms)
+        oms.positions["ETH/USD"] = OpenPosition("ETH/USD", qty=0.01, avg_entry_price=1900.0)
+
+        submitted = {}
+
+        def _capture(**kwargs):
+            submitted.update(kwargs)
+            return {"id": "oid1", "status": "accepted"}
+
+        broker.submit_order.side_effect = _capture
+        broker.wait_order_terminal.return_value = {
+            "id": "oid1",
+            "status": "filled",
+            "filled_qty": "0.01",
+            "filled_avg_price": "1900",
+        }
+        broker.get_order_by_client_id.return_value = None
+
+        intent = OrderIntent(
+            "mr",
+            "ETH/USD",
+            "sell",
+            qty=0.05,
+            mark_price=1900,
+            client_order_id="ax_clamp_test_001",
+        )
+        with patch("core.oms.has_submitted_id", return_value=False), patch(
+            "core.oms.record_submitted_id"
+        ):
+            order = oms.submit(intent, mids={"ETH/USD": 1900})
+        self.assertAlmostEqual(float(submitted.get("qty", 0)), 0.01)
+        self.assertEqual(order.state, OrderState.FILLED)
+
     def test_submit_rejects_naked_sell(self):
         broker = _mock_broker()
         risk = RiskManager("u1", limits=RiskLimits(max_order_notional=500))
         oms = OrderManagementSystem(broker, risk, live_orders=True)
         risk.bind_oms(oms)
-        intent = OrderIntent("mr", "ETH/USD", "sell", qty=0.05, mark_price=1900)
-        order = oms.submit(intent, mids={"ETH/USD": 1900})
+        intent = OrderIntent(
+            "mr", "ETH/USD", "sell", qty=0.05, mark_price=1900, client_order_id="ax_naked_1"
+        )
+        with patch("core.oms.has_submitted_id", return_value=False):
+            order = oms.submit(intent, mids={"ETH/USD": 1900})
         self.assertEqual(order.state, OrderState.REJECTED)
         self.assertEqual(order.last_error, "no_inventory")
         broker.submit_order.assert_not_called()
-
-
-class TestBracketsAndFlatten(unittest.TestCase):
     def test_apply_fill_sets_brackets(self):
         broker = _mock_broker()
         risk = RiskManager("u1")
@@ -148,8 +187,11 @@ class TestOmsDryRun(unittest.TestCase):
         risk = RiskManager("u1", limits=RiskLimits(max_order_notional=500))
         oms = OrderManagementSystem(broker, risk, live_orders=False)
         risk.bind_oms(oms)
-        intent = OrderIntent("mr", "ETH/USD", "buy", qty=0.01, mark_price=3500)
-        order = oms.submit(intent, mids={"ETH/USD": 3500})
+        intent = OrderIntent(
+            "mr", "ETH/USD", "buy", qty=0.01, mark_price=3500, client_order_id="ax_dry_1"
+        )
+        with patch("core.oms.has_submitted_id", return_value=False):
+            order = oms.submit(intent, mids={"ETH/USD": 3500})
         self.assertEqual(order.last_error, "live_orders_disabled")
         broker.submit_order.assert_not_called()
 

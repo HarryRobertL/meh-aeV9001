@@ -20,6 +20,13 @@ from typing import Any, Dict, Optional
 
 from core.alpaca_broker import AlpacaBroker, AlpacaBrokerError
 from utils.logger import log_event
+from utils.audit_ledger import audit_event
+from utils.order_ids import (
+    has_submitted_id,
+    make_client_order_id,
+    record_submitted_id,
+)
+from utils import round_trips
 
 
 class OrderState(str, Enum):
@@ -209,6 +216,11 @@ class OrderManagementSystem:
             f"adopted={adopted} open_orders={snap.open_order_count} "
             f"local_positions={len(local_pos)} equity={snap.equity:.2f}",
         )
+        audit_event(
+            "RECONCILE",
+            reason="bootstrap_or_manual",
+            qty=len(local_pos),
+        )
         return {
             "adopted": adopted,
             "open_orders": snap.open_order_count,
@@ -228,9 +240,20 @@ class OrderManagementSystem:
             intent.qty = 0.0
             return intent
         if intent.qty > owned + 1e-12:
+            previous = intent.qty
             log_event(
                 "RISK_CLAMP",
                 f"Sell {intent.symbol} requested={intent.qty} clamped_to={owned}",
+            )
+            audit_event(
+                "ORDER_CLAMPED",
+                client_order_id=intent.client_order_id,
+                strategy=intent.strategy_id,
+                symbol=intent.symbol,
+                side=intent.side,
+                qty=owned,
+                clamped_from_qty=previous,
+                reason="inventory_clamp",
             )
             intent.qty = owned
         return intent
@@ -274,11 +297,34 @@ class OrderManagementSystem:
                     f"LONG {symbol} qty={current.qty} avg={current.avg_entry_price} "
                     f"tp={current.tp_price} sl={current.sl_price}",
                 )
+                if not intent.is_risk_exit:
+                    try:
+                        round_trips.record_entry(
+                            strategy=intent.strategy_id,
+                            symbol=symbol,
+                            qty=fill_qty,
+                            entry_px=fill_price,
+                            entry_mid=intent.mark_price,
+                            client_order_id=intent.client_order_id,
+                        )
+                    except Exception:
+                        pass
             elif side == "sell":
                 current = self.positions.get(symbol)
                 if not current:
                     return
                 remaining = current.qty - fill_qty
+                try:
+                    round_trips.record_exit(
+                        symbol=symbol,
+                        qty=fill_qty,
+                        exit_px=fill_price,
+                        exit_mid=intent.mark_price,
+                        exit_reason=intent.strategy_id if intent.is_risk_exit else "strategy_sell",
+                        client_order_id=intent.client_order_id,
+                    )
+                except Exception:
+                    pass
                 if remaining <= 1e-8:
                     self.positions.pop(symbol, None)
                     self._flattening.discard(symbol)
@@ -302,11 +348,81 @@ class OrderManagementSystem:
             self._orders[intent.client_order_id] = order
             kill = self._kill_switch
 
+        audit_event(
+            "ORDER_INTENT",
+            client_order_id=intent.client_order_id,
+            strategy=intent.strategy_id,
+            symbol=intent.symbol,
+            side=intent.side,
+            qty=intent.qty,
+            mark_mid=intent.mark_price,
+            kill_switch=kill,
+            risk_exit=intent.is_risk_exit,
+        )
+
         if kill and not intent.is_risk_exit:
             order.state = OrderState.REJECTED
             order.last_error = "kill_switch"
             log_event("ORDER_REJECTED", "kill_switch")
+            audit_event(
+                "ORDER_REJECTED",
+                client_order_id=intent.client_order_id,
+                reason="kill_switch",
+                symbol=intent.symbol,
+                side=intent.side,
+                qty=intent.qty,
+            )
             return order
+
+        # Idempotency: local durable store
+        if has_submitted_id(intent.client_order_id) and not intent.is_risk_exit:
+            order.state = OrderState.REJECTED
+            order.last_error = "duplicate_client_order_id"
+            log_event("ORDER_REJECTED", f"duplicate {intent.client_order_id}")
+            audit_event(
+                "ORDER_REJECTED",
+                client_order_id=intent.client_order_id,
+                reason="duplicate_client_order_id",
+                symbol=intent.symbol,
+            )
+            return order
+
+        # Idempotency: venue may already have this client_order_id (restart)
+        if not intent.is_risk_exit:
+            try:
+                existing = self.broker.get_order_by_client_id(intent.client_order_id)
+            except Exception as exc:
+                existing = None
+                log_event("ORDER_LOOKUP_ERROR", str(exc))
+            if existing:
+                order.venue_order_id = str(existing.get("id"))
+                order.venue_response = existing
+                status = str(existing.get("status", "")).lower()
+                order.filled_qty = float(existing.get("filled_qty") or 0.0)
+                order.avg_px = float(existing.get("filled_avg_price") or 0.0 or 0)
+                if status == "filled":
+                    order.state = OrderState.FILLED
+                elif status == "partially_filled":
+                    order.state = OrderState.PARTIAL
+                elif status in {"new", "accepted", "pending_new", "held"}:
+                    order.state = OrderState.SUBMITTED
+                else:
+                    order.state = OrderState.CANCELED
+                record_submitted_id(
+                    intent.client_order_id,
+                    {"venue_order_id": order.venue_order_id, "adopted": True},
+                )
+                audit_event(
+                    "ORDER_ACK",
+                    client_order_id=intent.client_order_id,
+                    venue_order_id=order.venue_order_id,
+                    reason="adopted_existing",
+                    symbol=intent.symbol,
+                    side=intent.side,
+                    qty=intent.qty,
+                )
+                log_event("ORDER_ADOPTED", f"{intent.client_order_id} -> {order.venue_order_id}")
+                return order
 
         try:
             snap = self.snapshot(mids=mids)
@@ -314,6 +430,11 @@ class OrderManagementSystem:
             order.state = OrderState.REJECTED
             order.last_error = f"snapshot_failed:{exc}"
             log_event("ORDER_REJECTED", order.last_error)
+            audit_event(
+                "ORDER_REJECTED",
+                client_order_id=intent.client_order_id,
+                reason=order.last_error,
+            )
             return order
 
         self.clamp_sell_intent(intent, snap)
@@ -321,6 +442,12 @@ class OrderManagementSystem:
             order.state = OrderState.REJECTED
             order.last_error = "no_inventory"
             log_event("ORDER_REJECTED", f"{intent.symbol} no_inventory")
+            audit_event(
+                "ORDER_REJECTED",
+                client_order_id=intent.client_order_id,
+                reason="no_inventory",
+                symbol=intent.symbol,
+            )
             return order
 
         decision = self.risk.pre_trade(intent, snap)
@@ -328,6 +455,14 @@ class OrderManagementSystem:
             order.state = OrderState.REJECTED
             order.last_error = decision.reason
             log_event("ORDER_REJECTED", f"{intent.client_order_id} {decision.reason}")
+            audit_event(
+                "ORDER_REJECTED",
+                client_order_id=intent.client_order_id,
+                reason=decision.reason,
+                symbol=intent.symbol,
+                side=intent.side,
+                qty=intent.qty,
+            )
             return order
 
         order.state = OrderState.RISK_PASSED
@@ -336,6 +471,11 @@ class OrderManagementSystem:
             order.state = OrderState.REJECTED
             order.last_error = "live_orders_disabled"
             log_event("ORDER_DRY_RUN", f"{intent}")
+            audit_event(
+                "ORDER_REJECTED",
+                client_order_id=intent.client_order_id,
+                reason="live_orders_disabled",
+            )
             return order
 
         try:
@@ -353,11 +493,25 @@ class OrderManagementSystem:
             order.state = OrderState.REJECTED
             order.last_error = str(exc)
             log_event("ORDER_SUBMIT_FAIL", str(exc))
+            audit_event(
+                "ORDER_REJECTED",
+                client_order_id=intent.client_order_id,
+                reason=str(exc),
+            )
             return order
 
         order.venue_order_id = str(resp.get("id"))
         order.venue_response = resp
         order.state = OrderState.SUBMITTED
+        record_submitted_id(
+            intent.client_order_id,
+            {
+                "venue_order_id": order.venue_order_id,
+                "symbol": intent.symbol,
+                "side": intent.side,
+                "qty": intent.qty,
+            },
+        )
         log_event(
             "ORDER_SUBMITTED",
             {
@@ -369,6 +523,16 @@ class OrderManagementSystem:
                 "strategy": intent.strategy_id,
                 "risk_exit": intent.is_risk_exit,
             },
+        )
+        audit_event(
+            "ORDER_SUBMITTED",
+            client_order_id=intent.client_order_id,
+            venue_order_id=order.venue_order_id,
+            strategy=intent.strategy_id,
+            symbol=intent.symbol,
+            side=intent.side,
+            qty=intent.qty,
+            mark_mid=intent.mark_price,
         )
 
         if order.venue_order_id:
@@ -387,6 +551,9 @@ class OrderManagementSystem:
                         order.avg_px or intent.mark_price or 0.0,
                         intent,
                     )
+                    slip = None
+                    if intent.mark_price and order.avg_px:
+                        slip = (order.avg_px - intent.mark_price) / intent.mark_price * 1e4
                     log_event(
                         "TRADE_FILLED",
                         {
@@ -400,6 +567,20 @@ class OrderManagementSystem:
                             "status": "executed",
                             "exposure": round(order.filled_qty * (order.avg_px or 0.0), 4),
                         },
+                    )
+                    audit_event(
+                        "TRADE_FILLED",
+                        client_order_id=intent.client_order_id,
+                        venue_order_id=order.venue_order_id,
+                        strategy=intent.strategy_id,
+                        symbol=intent.symbol,
+                        side=intent.side,
+                        qty=order.filled_qty,
+                        fill_px=order.avg_px,
+                        mark_mid=intent.mark_price,
+                        slippage_bps=slip,
+                        tp=getattr(self.positions.get(intent.symbol), "tp_price", None),
+                        sl=getattr(self.positions.get(intent.symbol), "sl_price", None),
                     )
                 elif status == "partially_filled":
                     order.state = OrderState.PARTIAL
@@ -416,6 +597,12 @@ class OrderManagementSystem:
                         OrderState.REJECTED if status == "rejected" else OrderState.CANCELED
                     )
                     order.last_error = status
+                    audit_event(
+                        "ORDER_REJECTED",
+                        client_order_id=intent.client_order_id,
+                        venue_order_id=order.venue_order_id,
+                        reason=status,
+                    )
             except Exception as exc:
                 log_event("ORDER_POLL_ERROR", str(exc))
         return order
@@ -451,12 +638,26 @@ class OrderManagementSystem:
                     "BRACKET_TP",
                     f"{symbol} px={px} tp={pos.tp_price} qty={pos.qty}",
                 )
+                audit_event(
+                    "BRACKET_TP",
+                    symbol=symbol,
+                    qty=pos.qty,
+                    mark_mid=px,
+                    tp=pos.tp_price,
+                )
                 self._execute_emergency_flatten(symbol, pos.qty, reason="take_profit")
                 triggered += 1
             elif pos.sl_price and px <= pos.sl_price:
                 log_event(
                     "BRACKET_SL",
                     f"{symbol} px={px} sl={pos.sl_price} qty={pos.qty}",
+                )
+                audit_event(
+                    "BRACKET_SL",
+                    symbol=symbol,
+                    qty=pos.qty,
+                    mark_mid=px,
+                    sl=pos.sl_price,
                 )
                 self._execute_emergency_flatten(symbol, pos.qty, reason="stop_loss")
                 triggered += 1
@@ -499,8 +700,10 @@ class OrderManagementSystem:
     def hard_kill_switch_flatten_all(self) -> Dict[str, Any]:
         """Cancel open orders and market-sell every position to flat."""
         log_event("KILL_SWITCH_FLATTEN", "Initiating systemic liquidation")
+        audit_event("KILL_SWITCH", reason="hard_kill_switch_flatten_all", kill_switch=True)
         self._kill_switch = True
         self.cancel_all()
+        audit_event("FLATTEN", reason="cancel_all_open_orders")
 
         # Prefer venue inventory (authoritative)
         try:
@@ -661,7 +864,11 @@ class OrderManagementSystem:
             return order
 
 
-def signal_to_intent(strategy_name: str, signal: Dict[str, Any]) -> Optional[OrderIntent]:
+def signal_to_intent(
+    strategy_name: str,
+    signal: Dict[str, Any],
+    signal_key: Optional[str] = None,
+) -> Optional[OrderIntent]:
     """Map strategy dict → OrderIntent. Returns None for non-executable signals."""
     if not isinstance(signal, dict):
         return None
@@ -685,6 +892,9 @@ def signal_to_intent(strategy_name: str, signal: Dict[str, Any]) -> Optional[Ord
     tp_pct = float(tp) if tp is not None else _default_tp_pct()
     sl_pct = float(sl) if sl is not None else _default_sl_pct()
 
+    key = signal_key or str(signal.get("bar_ts") or signal.get("signal_key") or int(time.time() // 900))
+    client_order_id = make_client_order_id(strategy_name, symbol, side, key)
+
     return OrderIntent(
         strategy_id=strategy_name,
         symbol=symbol,
@@ -695,4 +905,5 @@ def signal_to_intent(strategy_name: str, signal: Dict[str, Any]) -> Optional[Ord
         mark_price=mark,
         tp_pct=tp_pct if side == "buy" else None,
         sl_pct=sl_pct if side == "buy" else None,
+        client_order_id=client_order_id,
     )

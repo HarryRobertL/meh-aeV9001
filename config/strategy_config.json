@@ -1,23 +1,51 @@
 {
   "user_id": "demo_user_001",
   "wallet_id": "wallet_demo_001",
-  "active_strategies": [
-    "supertrend", "mean_reversion", "grid_trading", "arbitrage", "triangular_arbitrage",
-    "breakout", "sentiment_nlp", "statistical_arbitrage", "volatility_switcher", "quant_model_switcher"
+  "live_allowlist": [
+    "mean_reversion",
+    "supertrend",
+    "breakout",
+    "grid_trading"
   ],
+  "active_strategies": [
+    "mean_reversion",
+    "supertrend",
+    "breakout",
+    "grid_trading"
+  ],
+  "archived_strategies": [
+    "arbitrage",
+    "triangular_arbitrage",
+    "sentiment_nlp",
+    "statistical_arbitrage"
+  ],
+  "meta_modules": [
+    "quant_model_switcher",
+    "volatility_switcher"
+  ],
+  "quarantined_strategies": [
+    "arbitrage",
+    "triangular_arbitrage",
+    "quant_model_switcher",
+    "volatility_switcher",
+    "sentiment_nlp",
+    "statistical_arbitrage"
+  ],
+  "patricia": {
+    "max_active": 3,
+    "min_sharpe": 1.2,
+    "max_drawdown": 0.15,
+    "require_positive_pnl": true,
+    "fallback": "top_k_by_score"
+  },
   "market_data": {
-    "symbols": ["BTC/USD", "ETH/USD", "SOL/USD", "AVAX/USD", "ETC/USD", "BTC/ETH"],
+    "symbols": ["BTC/USD", "ETH/USD", "SOL/USD", "AVAX/USD"],
     "timeframes": ["1m", "5m", "15m"],
     "strategy_symbols": {
       "supertrend": "BTC/USD",
       "mean_reversion": "ETH/USD",
       "grid_trading": "SOL/USD",
-      "breakout": "AVAX/USD",
-      "sentiment_nlp": "BTC/USD",
-      "volatility_switcher": "BTC/USD",
-      "statistical_arbitrage": ["ETH/USD", "ETC/USD"],
-      "arbitrage": "BTC/USD",
-      "triangular_arbitrage": ["BTC/USD", "ETH/USD", "BTC/ETH"]
+      "breakout": "AVAX/USD"
     }
   },
   "risk_parameters": {
@@ -25,5 +53,19 @@
     "max_trade_size_pct": 0.10,
     "drawdown_pause_threshold": 0.05,
     "exposure_limit_per_asset_pct": 0.20
+  },
+  "regime": {
+    "symbol": "BTC/USD",
+    "timeframe": "1m",
+    "daemon_interval_s": 5,
+    "mode_threshold": 0.02,
+    "atr_period": 14,
+    "max_lookback": 200,
+    "hysteresis_confirm": 2,
+    "min_dwell_s": 30,
+    "router": {
+      "MEAN_REVERSION": "mean_reversion",
+      "TREND_FOLLOWING": "breakout"
+    }
   }
 }

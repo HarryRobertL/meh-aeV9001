@@ -16,6 +16,7 @@ from core.oms import OrderManagementSystem
 from ai_layer.patricia import Patricia
 from utils.connectors import load_wallet, load_user_profile
 from data.collector import MarketDataBus
+from core.runtime import RegimeTradingRuntime
 
 
 class EngineCore:
@@ -30,24 +31,39 @@ class EngineCore:
         self.oms = oms or OrderManagementSystem(self.broker, self.risk_manager)
         self.risk_manager.bind_oms(self.oms)
         self.executor = Executor(self.bus, wallet_id, oms=self.oms, risk=self.risk_manager)
+        # Patricia retained for dashboard / metrics — not used for multi-strategy routing.
         self.strategy_decider = Patricia(user_id)
+        self.regime_runtime = RegimeTradingRuntime(
+            bus=self.bus,
+            wallet_id=wallet_id,
+            user_profile=self.user_profile,
+            oms=self.oms,
+            risk=self.risk_manager,
+            executor=self.executor,
+        )
+
+    def start_regime_runtime(self) -> None:
+        self.regime_runtime.start()
+
+    def stop_regime_runtime(self) -> None:
+        self.regime_runtime.stop()
 
     def run(self):
+        """Heartbeat / risk gate only — trading is bar-driven via RegimeTradingRuntime."""
         try:
-            log_event("ENGINE_START", f"User: {self.user_id} | Wallet: {self.wallet_id}")
+            log_event("ENGINE_HEARTBEAT", f"User: {self.user_id} | Wallet: {self.wallet_id}")
             if not self.risk_manager.daily_limit_ok():
                 log_event("RISK_HALT", f"User {self.user_id} reached daily loss cap.")
                 return
-
-            strategies_to_run = self.strategy_decider.get_active_strategies()
-            log_event("STRATEGIES_SELECTED", strategies_to_run)
-
-            for strategy_name in strategies_to_run:
-                if self.risk_manager.strategy_allowed(strategy_name):
-                    self.executor.execute_strategy(strategy_name, self.user_profile)
-                else:
-                    log_event("STRATEGY_SKIPPED", f"{strategy_name} blocked by risk policy.")
-
+            snap = self.regime_runtime.snapshot()
+            log_event(
+                "REGIME_SNAPSHOT",
+                {
+                    "regime": snap.active_regime.name,
+                    "natr": round(snap.current_volatility_score, 6),
+                    "symbol": snap.symbol,
+                },
+            )
         except Exception as e:
             log_event("ENGINE_ERROR", str(e))
 
@@ -63,8 +79,10 @@ if __name__ == "__main__":
         core.oms.reconcile()
         core.oms.bind_market_bus(bus)
         core.oms.start_bracket_monitor(bus)
+        core.start_regime_runtime()
         core.run()
     finally:
+        core.stop_regime_runtime()
         core.oms.stop_bracket_monitor()
         collector.stop()
         core.broker.close()

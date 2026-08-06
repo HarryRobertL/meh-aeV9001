@@ -1,3 +1,5 @@
+"""ARCHIVED — not on the live execution path. Class is ArchivedStrategy (inert to Executor)."""
+
 import os
 import requests
 import yfinance as yf
@@ -6,7 +8,7 @@ from strategies.live.base import BaseStrategy
 from ai_layer.finbert_worker import FinBertWorker
 
 
-class Strategy(BaseStrategy):
+class ArchivedStrategy(BaseStrategy):
     symbol = "BTC/USD"
 
     def __init__(self, bus, wallet_id, user_profile=None, **deps):

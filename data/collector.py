@@ -31,6 +31,7 @@ except Exception:
 from utils.logger import log_event
 
 TickCallback = Callable[[str, "Quote"], None]
+BarCallback = Callable[[str, str, "Bar"], None]
 
 TIMEFRAME_MS = {
     "1m": 60_000,
@@ -109,6 +110,8 @@ class MarketDataBus:
             lambda: deque(maxlen=bar_capacity)
         )
         self._subscribers: Dict[str, List[TickCallback]] = defaultdict(list)
+        # (symbol, timeframe) -> bar push callbacks
+        self._bar_subscribers: Dict[Tuple[str, str], List[BarCallback]] = defaultdict(list)
         # forming bar state for trade aggregation: (symbol, tf) -> Bar
         self._forming: Dict[Tuple[str, str], Bar] = {}
 
@@ -133,6 +136,19 @@ class MarketDataBus:
     def unsubscribe(self, symbol: str, callback: TickCallback) -> None:
         with self._lock:
             cbs = self._subscribers.get(symbol, [])
+            if callback in cbs:
+                cbs.remove(callback)
+
+    def subscribe_bars(self, symbol: str, timeframe: str, callback: BarCallback) -> None:
+        key = (symbol, _norm_tf(timeframe))
+        with self._lock:
+            if callback not in self._bar_subscribers[key]:
+                self._bar_subscribers[key].append(callback)
+
+    def unsubscribe_bars(self, symbol: str, timeframe: str, callback: BarCallback) -> None:
+        key = (symbol, _norm_tf(timeframe))
+        with self._lock:
+            cbs = self._bar_subscribers.get(key, [])
             if callback in cbs:
                 cbs.remove(callback)
 
@@ -207,8 +223,15 @@ class MarketDataBus:
                     self.stats.dropped += 1
                 ring.append(bar)
             self.stats.published_bars += 1
+            callbacks = list(self._bar_subscribers.get(key, []))
+        for cb in callbacks:
+            try:
+                cb(symbol, key[1], bar)
+            except Exception:
+                continue
 
     def seed_bars(self, symbol: str, timeframe: str, bars: Iterable[Bar]) -> None:
+        """Fill rings silently (no subscriber fan-out — avoids bootstrap storms)."""
         key = (symbol, _norm_tf(timeframe))
         with self._lock:
             ring = self._bars[key]

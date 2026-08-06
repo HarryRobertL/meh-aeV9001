@@ -1,3 +1,7 @@
+"""Strategy performance metrics for Patricia — prefer round-trip analytics."""
+
+from __future__ import annotations
+
 import ast
 import os
 from collections import defaultdict
@@ -6,11 +10,21 @@ from typing import Dict
 
 def get_strategy_metrics(user_id: str) -> Dict[str, Dict[str, float]]:
     """
-    Build lightweight per-strategy metrics from executed trade logs.
-    This is intentionally simple and log-backed so Patricia can run
-    without introducing a larger analytics dependency.
+    Prefer closed round-trip metrics when available; fall back to log scrape.
     """
-    del user_id  # current log format is global, not per-user
+    del user_id
+    try:
+        from utils.round_trips import metrics_for_patricia
+
+        trips = metrics_for_patricia()
+        if trips:
+            return trips
+    except Exception:
+        pass
+    return _metrics_from_trade_logs()
+
+
+def _metrics_from_trade_logs() -> Dict[str, Dict[str, float]]:
     stats = defaultdict(lambda: {"wins": 0, "losses": 0, "pnl": 0.0, "trades": 0})
     log_path = os.path.join("logs", "arbitrax_engine.log")
 
@@ -19,7 +33,7 @@ def get_strategy_metrics(user_id: str) -> Dict[str, Dict[str, float]]:
 
     with open(log_path, "r", encoding="utf-8") as log_file:
         for line in log_file:
-            if "[TRADE_EXECUTED]" not in line:
+            if "[TRADE_EXECUTED]" not in line and "[TRADE_FILLED]" not in line:
                 continue
 
             payload = _extract_payload(line)

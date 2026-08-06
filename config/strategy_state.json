@@ -1,12 +1,6 @@
 {
-  "arbitrage": false,
-  "breakout": true,
-  "grid_trading": true,
   "mean_reversion": true,
-  "quant_model_switcher": true,
-  "sentiment_nlp": true,
-  "statistical_arbitrage": true,
   "supertrend": true,
-  "triangular_arbitrage": true,
-  "volatility_switcher": true
+  "breakout": true,
+  "grid_trading": true
 }

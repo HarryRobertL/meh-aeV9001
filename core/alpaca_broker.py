@@ -18,6 +18,39 @@ except Exception:
     pass
 
 
+def resolve_trading_base_url() -> str:
+    """
+    Paper by default. Live URL only when:
+      ARBITRAX_TRADING_MODE=live
+      ARBITRAX_LIVE_TRADING=1
+      logs/soak_passed.json exists with passed=true
+    """
+    paper = os.getenv("ALPACA_PAPER_BASE_URL", "https://paper-api.alpaca.markets/v2")
+    live = os.getenv("ALPACA_LIVE_BASE_URL", "https://api.alpaca.markets/v2")
+    mode = os.getenv("ARBITRAX_TRADING_MODE", "paper").strip().lower()
+    live_flag = os.getenv("ARBITRAX_LIVE_TRADING", "0").strip().lower() in {"1", "true", "yes"}
+    soak_path = os.getenv("ARBITRAX_SOAK_PASSED_PATH", os.path.join("logs", "soak_passed.json"))
+    soak_ok = False
+    if os.path.exists(soak_path):
+        try:
+            import json
+
+            with open(soak_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            soak_ok = bool(data.get("passed"))
+        except Exception:
+            soak_ok = False
+    if mode == "live" and live_flag and soak_ok:
+        log_event("BROKER_MODE", f"LIVE trading endpoint enabled: {live}")
+        return live
+    if mode == "live" and (not live_flag or not soak_ok):
+        log_event(
+            "BROKER_MODE",
+            f"Live requested but gate failed live_flag={live_flag} soak_ok={soak_ok}; using paper",
+        )
+    return paper
+
+
 class AlpacaBrokerError(RuntimeError):
     def __init__(self, status: int, body: str):
         super().__init__(f"alpaca_{status}:{body[:300]}")
@@ -26,7 +59,7 @@ class AlpacaBrokerError(RuntimeError):
 
 
 class AlpacaBroker:
-    """Thin sync client for Alpaca paper trading endpoints."""
+    """Thin sync client for Alpaca paper/live trading endpoints."""
 
     def __init__(
         self,
@@ -36,10 +69,7 @@ class AlpacaBroker:
     ) -> None:
         self.api_key = api_key or os.getenv("ALPACA_API_KEY", "")
         self.api_secret = api_secret or os.getenv("ALPACA_API_SECRET", "")
-        self.base_url = (
-            base_url
-            or os.getenv("ALPACA_PAPER_BASE_URL", "https://paper-api.alpaca.markets/v2")
-        ).rstrip("/")
+        self.base_url = (base_url or resolve_trading_base_url()).rstrip("/")
         self._client: Optional[httpx.Client] = None
 
     @property
@@ -122,8 +152,21 @@ class AlpacaBroker:
     def get_order(self, order_id: str) -> Dict[str, Any]:
         return self.request("GET", f"/orders/{order_id}")
 
-    def get_order_by_client_id(self, client_order_id: str) -> Dict[str, Any]:
-        return self.request("GET", f"/orders:by_client_order_id", params={"client_order_id": client_order_id})
+    def get_order_by_client_id(self, client_order_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            return self.request(
+                "GET",
+                "/orders:by_client_order_id",
+                params={"client_order_id": client_order_id},
+            )
+        except AlpacaBrokerError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def get_orders(self, status: str = "all", limit: int = 100) -> List[Dict[str, Any]]:
+        data = self.request("GET", "/orders", params={"status": status, "limit": limit, "direction": "desc"})
+        return data if isinstance(data, list) else []
 
     def submit_order(
         self,

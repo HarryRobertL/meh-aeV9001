@@ -1,7 +1,7 @@
 """Bus-driven base contract for live strategies.
 
 Strategies MUST NOT call REST (fetch_ohlcv / fetch_ticker / ccxt).
-All market data comes from MarketDataBus rings seeded/streamed by the collector.
+Hot path: on_data(bar). run() is a test/compat shim only.
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 class BaseStrategy(ABC):
     symbol: str = "BTC/USD"
     symbols: List[str] = []
+    # Timeframe used by run() shim when pulling the last bar
+    signal_timeframe: str = "15m"
 
     def __init__(
         self,
@@ -72,5 +74,14 @@ class BaseStrategy(ABC):
         return {"signal": "hold", "reason": "warming_up", "exposure": 0.0}
 
     @abstractmethod
-    def run(self) -> dict:
+    def on_data(self, bar: "Bar") -> Optional[dict]:
+        """Event-driven hot path — called when a bar is pushed for this strategy's symbol."""
         raise NotImplementedError
+
+    def run(self) -> dict:
+        """Compat shim for unit tests — not used by RegimeTradingRuntime."""
+        rows = self.bars(timeframe=self.signal_timeframe, limit=max(2, 1))
+        if not rows:
+            return self.hold_warming()
+        result = self.on_data(rows[-1])
+        return result if result is not None else {"signal": "hold", "exposure": 0.0}

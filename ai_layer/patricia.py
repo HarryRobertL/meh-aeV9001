@@ -1,55 +1,120 @@
+"""Deterministic Patricia strategy selector — AI ranking without randomness."""
 
-import random
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, List, Tuple
+
 from utils.logger import log_event
 from utils.performance import get_strategy_metrics
 from utils.strategy_state import load_strategy_state
 
-class Patricia:
-    def __init__(self, user_id):
-        self.user_id = user_id
-        self.memory = {}
+DEFAULT_ALLOWLIST = [
+    "mean_reversion",
+    "supertrend",
+    "breakout",
+    "grid_trading",
+]
 
-    def get_active_strategies(self):
+DEFAULT_PATRICIA = {
+    "max_active": 3,
+    "min_sharpe": 1.2,
+    "max_drawdown": 0.15,
+    "require_positive_pnl": True,
+    "fallback": "top_k_by_score",
+}
+
+
+def _load_config() -> Dict[str, Any]:
+    path = os.path.join("config", "strategy_config.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def score_strategy(metrics: Dict[str, float]) -> float:
+    sharpe = float(metrics.get("sharpe", 0.0))
+    drawdown = float(metrics.get("drawdown", 0.0))
+    pnl = float(metrics.get("pnl", 0.0))
+    sign = 1.0 if pnl > 0 else (-1.0 if pnl < 0 else 0.0)
+    return sharpe - (2.0 * drawdown) + (0.1 * sign)
+
+
+class Patricia:
+    def __init__(self, user_id: str):
+        self.user_id = user_id
+        self.memory: Dict[str, Any] = {}
+        cfg = _load_config()
+        self.allowlist: List[str] = list(
+            cfg.get("live_allowlist") or cfg.get("active_strategies") or DEFAULT_ALLOWLIST
+        )
+        self.patricia_cfg: Dict[str, Any] = {
+            **DEFAULT_PATRICIA,
+            **(cfg.get("patricia") or {}),
+        }
+
+    def get_active_strategies(self) -> List[str]:
         try:
             log_event("PATRICIA_WAKE", f"Evaluating optimal strategy mix for {self.user_id}")
-            strategy_pool = [
-                "supertrend",
-                "mean_reversion",
-                "grid_trading",
-                "arbitrage",
-                "triangular_arbitrage",
-                "breakout",
-                "sentiment_nlp",
-                "quant_model_switcher",
-                "statistical_arbitrage",
-                "volatility_switcher"
-            ]
             strategy_state = load_strategy_state()
-            enabled_pool = [strategy for strategy in strategy_pool if strategy_state.get(strategy, True)]
-            if enabled_pool:
-                strategy_pool = enabled_pool
+            pool = [
+                s
+                for s in self.allowlist
+                if strategy_state.get(s, True)
+            ]
+            if not pool:
+                log_event(
+                    "PATRICIA_DECISION",
+                    {"selected": [], "scores": {}, "reason": "empty_allowlist"},
+                )
+                return []
 
             performance_data = get_strategy_metrics(self.user_id)
+            scored: List[Tuple[str, float, Dict[str, float]]] = []
+            for strat in pool:
+                metrics = performance_data.get(strat, {"sharpe": 0.0, "drawdown": 1.0, "pnl": 0.0})
+                scored.append((strat, score_strategy(metrics), metrics))
 
-            selected_strategies = []
-            for strat in strategy_pool:
-                metrics = performance_data.get(strat, {})
-                sharpe = metrics.get("sharpe", 1.0)
-                drawdown = metrics.get("drawdown", 0.0)
-                pnl = metrics.get("pnl", 0.0)
+            # Stable sort: higher score first, then name ascending for ties
+            scored.sort(key=lambda x: (-x[1], x[0]))
 
-                # Basic AI logic: Sharpe > 1.2, drawdown < 15%, recent PnL positive
-                if sharpe > 1.2 and drawdown < 0.15 and pnl > 0:
-                    selected_strategies.append(strat)
+            min_sharpe = float(self.patricia_cfg.get("min_sharpe", 1.2))
+            max_dd = float(self.patricia_cfg.get("max_drawdown", 0.15))
+            require_pnl = bool(self.patricia_cfg.get("require_positive_pnl", True))
+            max_active = int(self.patricia_cfg.get("max_active", 3))
+            fallback = str(self.patricia_cfg.get("fallback", "top_k_by_score"))
 
-            # Fallback logic: if no strategy passes filters, run 3 randomly
-            if not selected_strategies:
-                log_event("PATRICIA_FALLBACK", "No strategy passed filters, picking 3 randomly.")
-                selected_strategies = random.sample(strategy_pool, 3)
+            passed = []
+            for name, _sc, metrics in scored:
+                sharpe = float(metrics.get("sharpe", 0.0))
+                drawdown = float(metrics.get("drawdown", 1.0))
+                pnl = float(metrics.get("pnl", 0.0))
+                if sharpe > min_sharpe and drawdown < max_dd and (not require_pnl or pnl > 0):
+                    passed.append(name)
 
-            log_event("PATRICIA_DECISION", selected_strategies)
-            return selected_strategies
+            reason = "threshold_pass"
+            if passed:
+                selected = passed[:max_active]
+            elif fallback == "top_k_by_score":
+                selected = [name for name, _, _ in scored[:max_active]]
+                reason = "top_k_by_score"
+            else:
+                selected = []
+                reason = "fail_closed_empty"
+
+            scores = {name: round(sc, 6) for name, sc, _ in scored}
+            decision = {"selected": selected, "scores": scores, "reason": reason}
+            self.memory["last_decision"] = decision
+            log_event("PATRICIA_DECISION", decision)
+            # Keep string list for legacy runtime parsers that expect list-like
+            log_event("STRATEGIES_SELECTED", selected)
+            return selected
 
         except Exception as e:
             log_event("PATRICIA_ERROR", str(e))
-            return random.sample(strategy_pool, 3)  # safety fallback
+            return []
