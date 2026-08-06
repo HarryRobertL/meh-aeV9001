@@ -2,17 +2,20 @@
 
 NOT a live Strategy. Instantiated once by core.runtime / RegimeDetectionDaemon.
 Hot path must never call evaluate_regime_state — only the daemon does.
+
+Dual-band macro classification:
+  natr >= trend_threshold -> TREND
+  natr <= range_threshold -> RANGING_LOW_VOL
+  else                    -> MEAN_REVERSION
 """
 
 from __future__ import annotations
-
-from typing import Optional
 
 import numpy as np
 
 try:
     from numba import jit
-except ImportError:  # pragma: no cover - numba required in production
+except ImportError:  # pragma: no cover
     def jit(*_args, **_kwargs):  # type: ignore
         def deco(fn):
             return fn
@@ -20,7 +23,7 @@ except ImportError:  # pragma: no cover - numba required in production
         return deco
 
 
-from core.regime_manager import MarketRegime, RegimeStateContract
+from core.regime_manager import MacroRegime, RegimeStateContract
 
 
 @jit(nopython=True, cache=True)
@@ -37,8 +40,6 @@ def calculate_natr_fast(
 
     tr_len = n - 1
     total_tr = 0.0
-    # Rolling sum over the last atr_period true ranges without a full TR alloc.
-    # Compute TR on the fly for the window ending at the latest bar.
     start = tr_len - atr_period
     if start < 0:
         return -1.0
@@ -61,24 +62,33 @@ def calculate_natr_fast(
 
 
 class VolatilityRegimeSwitcher:
-    """Fixed-capacity ring buffer + Numba NATR regime classifier."""
+    """Fixed-capacity ring buffer + Numba NATR dual-band regime classifier."""
 
     def __init__(
         self,
         symbol: str,
         max_lookback: int = 200,
-        mode_threshold: float = 0.02,
+        trend_threshold: float = 0.02,
+        range_threshold: float = 0.01,
         atr_period: int = 14,
+        mode_threshold: float | None = None,
     ) -> None:
         self.symbol = symbol
         self.max_lookback = int(max_lookback)
-        self.mode_threshold = float(mode_threshold)
+        # Back-compat: mode_threshold aliases trend_threshold
+        if mode_threshold is not None:
+            trend_threshold = float(mode_threshold)
+        self.trend_threshold = float(trend_threshold)
+        self.range_threshold = float(range_threshold)
+        if self.range_threshold >= self.trend_threshold:
+            self.range_threshold = max(0.0, self.trend_threshold * 0.5)
         self.atr_period = int(atr_period)
+        # Alias for older tests/callers
+        self.mode_threshold = self.trend_threshold
 
         self._high_buffer = np.zeros(self.max_lookback, dtype=np.float64)
         self._low_buffer = np.zeros(self.max_lookback, dtype=np.float64)
         self._close_buffer = np.zeros(self.max_lookback, dtype=np.float64)
-        # Scratch for ordered contiguous views when the ring is full (reused).
         self._work_high = np.zeros(self.max_lookback, dtype=np.float64)
         self._work_low = np.zeros(self.max_lookback, dtype=np.float64)
         self._work_close = np.zeros(self.max_lookback, dtype=np.float64)
@@ -91,7 +101,6 @@ class VolatilityRegimeSwitcher:
         return self._count
 
     def update_ticks_and_shift(self, high: float, low: float, close: float) -> None:
-        """Append one OHLCV close into the circular buffer (no buffer reallocation)."""
         i = self._write_idx
         self._high_buffer[i] = high
         self._low_buffer[i] = low
@@ -106,7 +115,6 @@ class VolatilityRegimeSwitcher:
         lows: np.ndarray,
         closes: np.ndarray,
     ) -> None:
-        """Bootstrap rings from historical arrays (bootstrap only)."""
         n = min(len(closes), self.max_lookback)
         if n <= 0:
             return
@@ -121,13 +129,12 @@ class VolatilityRegimeSwitcher:
             empty = np.empty(0, dtype=np.float64)
             return empty, empty, empty
         if n < self.max_lookback:
-            # Filled 0..n-1 in order; write_idx == n
             return (
                 self._high_buffer[:n],
                 self._low_buffer[:n],
                 self._close_buffer[:n],
             )
-        start = self._write_idx  # oldest
+        start = self._write_idx
         for i in range(n):
             j = (start + i) % n
             self._work_high[i] = self._high_buffer[j]
@@ -136,11 +143,10 @@ class VolatilityRegimeSwitcher:
         return self._work_high, self._work_low, self._work_close
 
     def evaluate_regime_state(self, current_time_ns: int) -> RegimeStateContract:
-        """Daemon-only: classify regime from ring buffers."""
         if self._count < (self.atr_period + 2):
             return RegimeStateContract(
                 symbol=self.symbol,
-                active_regime=MarketRegime.UNKNOWN,
+                macro_regime=MacroRegime.UNKNOWN,
                 normalized_atr=0.0,
                 timestamp_ns=current_time_ns,
             )
@@ -149,22 +155,23 @@ class VolatilityRegimeSwitcher:
         normalized_atr = float(calculate_natr_fast(h, l, c, self.atr_period))
 
         if normalized_atr < 0:
-            regime = MarketRegime.UNKNOWN
+            regime = MacroRegime.UNKNOWN
             normalized_atr = 0.0
-        elif normalized_atr > self.mode_threshold:
-            regime = MarketRegime.TREND_FOLLOWING
+        elif normalized_atr >= self.trend_threshold:
+            regime = MacroRegime.TREND
+        elif normalized_atr <= self.range_threshold:
+            regime = MacroRegime.RANGING_LOW_VOL
         else:
-            regime = MarketRegime.MEAN_REVERSION
+            regime = MacroRegime.MEAN_REVERSION
 
         return RegimeStateContract(
             symbol=self.symbol,
-            active_regime=regime,
+            macro_regime=regime,
             normalized_atr=normalized_atr,
             timestamp_ns=current_time_ns,
         )
 
 
-# Back-compat advisory names (research tooling) — not used by Executor.
 def suggest_regime(*_args, **_kwargs):
     raise RuntimeError(
         "suggest_regime removed from execution path; use VolatilityRegimeSwitcher via RegimeDetectionDaemon"

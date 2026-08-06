@@ -1,25 +1,18 @@
-"""Advisory strategy allocator — NOT on the live execution path.
+"""Quant trend model voter — breakout vs supertrend (daemon-only).
 
-Executor / Patricia never import this module as a tradeable strategy.
-Use from research notebooks or offline tooling only.
+NOT a live Strategy. QuantTrendVotingDaemon calls vote_trend_model every ~10s.
+Hot path must never invoke this module.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List
 
-import pandas as pd
-
+from core.regime_manager import TacticalTrendSelection
 from utils.logger import log_event
 from utils.performance import get_strategy_metrics
 
-# Live allowlist only — archived/meta names are never suggested for execution.
-STRATEGY_POOL = [
-    "mean_reversion",
-    "supertrend",
-    "breakout",
-    "grid_trading",
-]
+TREND_CANDIDATES = ("breakout", "supertrend")
 
 ALLOCATION_THRESHOLDS = {
     "sharpe_min": 1.2,
@@ -27,39 +20,68 @@ ALLOCATION_THRESHOLDS = {
     "volatility_max": 0.25,
 }
 
+STRATEGY_POOL = [
+    "mean_reversion",
+    "supertrend",
+    "breakout",
+    "grid_trading",
+]
+
+
+def _score(metrics: Dict[str, float]) -> float:
+    sharpe = float(metrics.get("sharpe", 0.0))
+    drawdown = float(metrics.get("drawdown", 0.0))
+    pnl = float(metrics.get("pnl", 0.0))
+    sign = 1.0 if pnl > 0 else (-1.0 if pnl < 0 else 0.0)
+    return sharpe - (2.0 * drawdown) + (0.1 * sign)
+
+
+def vote_trend_model(
+    wallet_id: str,
+    *,
+    default: TacticalTrendSelection = TacticalTrendSelection.BREAKOUT,
+) -> TacticalTrendSelection:
+    """Pick breakout vs supertrend by Patricia-style score. Cold start → default."""
+    metrics = get_strategy_metrics(wallet_id) or {}
+    scored: List[tuple[str, float]] = []
+    for name in TREND_CANDIDATES:
+        m = metrics.get(name)
+        if not m:
+            continue
+        # Require at least some signal that metrics exist (any key).
+        if not isinstance(m, dict):
+            continue
+        scored.append((name, _score(m)))
+
+    if len(scored) < 1:
+        return default
+
+    scored.sort(key=lambda x: x[1], reverse=True)
+    winner = scored[0][0]
+    log_event(
+        "QUANT_VOTE",
+        {"winner": winner, "scores": {n: round(s, 4) for n, s in scored}},
+    )
+    if winner == "supertrend":
+        return TacticalTrendSelection.SUPERTREND
+    return TacticalTrendSelection.BREAKOUT
+
 
 def suggest_allocations(wallet_id: str) -> Dict[str, Any]:
-    """Return advisory weights; does not submit orders or emit trade intents."""
+    """Legacy advisory allocator kept for research tooling / tests."""
     metrics = get_strategy_metrics(wallet_id)
     if not metrics:
         log_event("QUANT_SWITCHER", "No strategy performance data found.")
         return {"signal": "hold", "strategies": [], "exposure": 0.0}
 
-    rows = []
-    for strategy, values in metrics.items():
-        if strategy not in STRATEGY_POOL:
-            continue
-        rows.append(
-            {
-                "strategy": strategy,
-                "pnl": values.get("pnl", 0.0),
-                "sharpe": values.get("sharpe", 0.0),
-                "drawdown": values.get("drawdown", 0.0),
-            }
-        )
-    logs_df = pd.DataFrame(rows)
-    if logs_df.empty:
-        return {"signal": "hold", "strategies": [], "exposure": 0.0}
-
     decisions: List[Dict[str, Any]] = []
     for strategy in STRATEGY_POOL:
-        row = logs_df[logs_df["strategy"] == strategy]
-        if row.empty:
+        values = metrics.get(strategy)
+        if not values:
             continue
-        sharpe = float(row["sharpe"].iloc[0])
-        drawdown = float(row["drawdown"].iloc[0])
-        volatility = abs(float(row["pnl"].iloc[0])) * 0.01
-
+        sharpe = float(values.get("sharpe", 0.0))
+        drawdown = float(values.get("drawdown", 0.0))
+        volatility = abs(float(values.get("pnl", 0.0))) * 0.01
         if (
             sharpe > ALLOCATION_THRESHOLDS["sharpe_min"]
             and drawdown < ALLOCATION_THRESHOLDS["drawdown_max"]
@@ -83,5 +105,4 @@ def suggest_allocations(wallet_id: str) -> Dict[str, Any]:
             "strategies": decisions,
             "exposure": sum(d["weight"] for d in decisions),
         }
-
     return {"signal": "hold", "strategies": [], "exposure": 0.0}

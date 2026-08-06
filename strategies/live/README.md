@@ -1,17 +1,20 @@
 # strategies/live
 
-Bus-driven live strategies. Hot path is event-driven `on_data(bar)` via `core.runtime.RegimeTradingRuntime`.
+Bus-driven live strategies. Hot path is event-driven `on_data(bar)` via
+`core.runtime.RegimeTradingRuntime` with hierarchical exclusive routing.
 
-## Regime router (exclusive)
+## Hierarchy
 
-| Regime | Strategy |
-|--------|----------|
-| MEAN_REVERSION | `mean_reversion` |
-| TREND_FOLLOWING | `breakout` |
-| SYSTEM_HALT | OMS flatten |
-| UNKNOWN | no-op |
+| MacroRegime | Tactical | Strategy |
+|-------------|----------|----------|
+| MEAN_REVERSION | — | `mean_reversion` (ETH/USD) |
+| RANGING_LOW_VOL | — | `grid_trading` (SOL/USD) |
+| TREND | BREAKOUT | `breakout` (AVAX/USD) |
+| TREND | SUPERTREND | `supertrend` (BTC/USD) |
+| SYSTEM_HALT | — | OMS flatten |
+| UNKNOWN | — | no-op |
 
-`supertrend` and `grid_trading` remain allowlisted for future regimes but are **never** invoked by the hot path.
+Exactly one strategy runs per bar event. Vol daemon (5s) sets macro; quant daemon (10s) votes trend model.
 
 ## Contract
 
@@ -26,5 +29,5 @@ class Strategy(BaseStrategy):
 
 Hard rules:
 - No `ccxt` / `fetch_*`
-- No NATR / regime math on the hot path
+- No NATR / quant voting on the hot path
 - Alpaca crypto symbols (`BTC/USD`, …)

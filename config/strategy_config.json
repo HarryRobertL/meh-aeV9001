@@ -58,14 +58,17 @@
     "symbol": "BTC/USD",
     "timeframe": "1m",
     "daemon_interval_s": 5,
-    "mode_threshold": 0.02,
+    "trend_threshold": 0.02,
+    "range_threshold": 0.01,
     "atr_period": 14,
     "max_lookback": 200,
     "hysteresis_confirm": 2,
     "min_dwell_s": 30,
-    "router": {
-      "MEAN_REVERSION": "mean_reversion",
-      "TREND_FOLLOWING": "breakout"
+    "quant": {
+      "daemon_interval_s": 10,
+      "hysteresis_confirm": 2,
+      "min_dwell_s": 60,
+      "default_trend_model": "BREAKOUT"
     }
   }
 }

@@ -59,7 +59,8 @@ class EngineCore:
             log_event(
                 "REGIME_SNAPSHOT",
                 {
-                    "regime": snap.active_regime.name,
+                    "macro": snap.macro_regime.name,
+                    "trend_model": snap.active_trend_model.name,
                     "natr": round(snap.current_volatility_score, 6),
                     "symbol": snap.symbol,
                 },
